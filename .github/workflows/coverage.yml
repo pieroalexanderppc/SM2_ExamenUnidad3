@@ -1,0 +1,133 @@
+name: Cobertura de pruebas
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  UMBRAL_DOMINIO: "80"
+  UMBRAL_DATOS: "7"
+  UMBRAL_PRESENTACION: "17"
+
+jobs:
+  cobertura:
+    name: Cobertura por capa
+    runs-on: ubuntu-latest
+    steps:
+      - name: Obtener código
+        uses: actions/checkout@v4
+
+      - name: Configurar Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar herramientas LCOV
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lcov
+
+      - name: Instalar dependencias
+        run: flutter pub get
+
+      - name: Ejecutar pruebas con cobertura
+        run: flutter test --coverage
+
+      - name: Excluir archivos generados y generar reporte HTML
+        run: |
+          lcov --remove coverage/lcov.info \
+            '**/*.g.dart' \
+            '**/*.freezed.dart' \
+            '**/firebase_options.dart' \
+            -o coverage/lcov.filtered.info \
+            --ignore-errors unused
+          lcov --summary coverage/lcov.filtered.info
+          genhtml coverage/lcov.filtered.info -o coverage/html
+
+      - name: Publicar reporte HTML de cobertura
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-cobertura-html
+          path: coverage/html
+
+      - name: Calcular cobertura por capa y validar umbrales
+        id: calcular
+        run: |
+          python scripts/cobertura_por_capa.py \
+            --lcov coverage/lcov.filtered.info \
+            --summary-file "$GITHUB_STEP_SUMMARY" \
+            --markdown-out coverage/resumen_cobertura.md \
+            --min-dominio "$UMBRAL_DOMINIO" \
+            --min-datos "$UMBRAL_DATOS" \
+            --min-presentacion "$UMBRAL_PRESENTACION"
+
+      - name: Guardar resumen para comentario en PR
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: resumen-cobertura-md
+          path: coverage/resumen_cobertura.md
+
+  comentar-pr:
+    name: Comentar cobertura en PR
+    needs: cobertura
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Descargar resumen de cobertura
+        uses: actions/download-artifact@v4
+        with:
+          name: resumen-cobertura-md
+          path: coverage
+
+      - name: Publicar comentario en el Pull Request
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = 'coverage/resumen_cobertura.md';
+            const estado = '${{ needs.cobertura.result }}' === 'success'
+              ? '✅ Umbrales cumplidos'
+              : '❌ Umbral de cobertura no alcanzado';
+            let cuerpo = `### ${estado}\n\n`;
+            if (fs.existsSync(path)) {
+              cuerpo += fs.readFileSync(path, 'utf8');
+            } else {
+              cuerpo += 'No se pudo generar la tabla de cobertura.';
+            }
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const marker = '## Cobertura de pruebas por capa';
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body: cuerpo,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: cuerpo,
+              });
+            }
